@@ -1,18 +1,42 @@
+# IMPORTANT: Load environment variables FIRST before anything else
+from dotenv import load_dotenv
 import os
+
+# Load .env file - THIS MUST BE AT THE TOP!
+load_dotenv()
+
+# Now import everything else
 import uvicorn
 import asyncio
 import logging
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, validator
 from typing import List, Optional
-from serpapi import GoogleSearch
+try:
+    from serpapi import GoogleSearch
+except ImportError:
+    try:
+        from serpapi.google_search import GoogleSearch
+    except ImportError:
+        raise ImportError(
+            "SerpAPI not properly installed. Please run:\n"
+            "pip uninstall serpapi google-search-results -y\n"
+            "pip install google-search-results"
+        )
 from crewai import Agent, Task, Crew, Process, LLM
 from datetime import datetime
 from functools import lru_cache
 
-# Load API Keys
-GEMINI_API_KEY = os.getenv("GOOGLE_API_KEY", "your_gemini_api_key_here")
-SERP_API_KEY = os.getenv("SERP_API_KEY", "your_serpapi_key_here")
+# Load API Keys - NO DEFAULTS FOR SECURITY
+GEMINI_API_KEY = os.getenv("GOOGLE_API_KEY")
+SERP_API_KEY = os.getenv("SERP_API_KEY")
+
+# Validate API keys are present
+if not GEMINI_API_KEY:
+    raise ValueError("GOOGLE_API_KEY environment variable is required")
+if not SERP_API_KEY:
+    raise ValueError("SERP_API_KEY environment variable is required")
 
 # Initialize Logger
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -20,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 
 # ==============================================
-# 🤖 Initialize Google Gemini AI (LLM)
+# Initialize Google Gemini AI (LLM)
 # ==============================================
 @lru_cache(maxsize=1)
 def initialize_llm():
@@ -32,7 +56,7 @@ def initialize_llm():
     )
 
 # ==============================================
-# 📝 Pydantic Models
+# Pydantic Models
 # ==============================================
 class FlightRequest(BaseModel):
     origin: str
@@ -40,11 +64,65 @@ class FlightRequest(BaseModel):
     outbound_date: str
     return_date: str
 
+    @validator('origin', 'destination')
+    def validate_airport_code(cls, v):
+        v = v.strip().upper()
+        if len(v) != 3:
+            raise ValueError('Airport code must be 3 characters')
+        return v
+
+    @validator('outbound_date', 'return_date')
+    def validate_date_format(cls, v):
+        try:
+            datetime.strptime(v, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError('Date must be in YYYY-MM-DD format')
+        return v
+
+    @validator('return_date')
+    def validate_return_after_outbound(cls, v, values):
+        if 'outbound_date' in values:
+            outbound = datetime.strptime(values['outbound_date'], "%Y-%m-%d")
+            return_date = datetime.strptime(v, "%Y-%m-%d")
+            if return_date <= outbound:
+                raise ValueError('Return date must be after outbound date')
+        return v
+
 
 class HotelRequest(BaseModel):
     location: str
     check_in_date: str
     check_out_date: str
+
+    @validator('location')
+    def validate_location(cls, v):
+        v = v.strip()
+        if len(v) < 2:
+            raise ValueError('Location must be at least 2 characters')
+        return v
+
+    @validator('check_in_date', 'check_out_date')
+    def validate_date_format(cls, v):
+        try:
+            datetime.strptime(v, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError('Date must be in YYYY-MM-DD format')
+        return v
+
+    @validator('check_out_date')
+    def validate_checkout_after_checkin(cls, v, values):
+        if 'check_in_date' in values:
+            check_in = datetime.strptime(values['check_in_date'], "%Y-%m-%d")
+            check_out = datetime.strptime(v, "%Y-%m-%d")
+            if check_out <= check_in:
+                raise ValueError('Check-out date must be after check-in date')
+        return v
+
+
+class CompleteSearchRequest(BaseModel):
+    """Request model for complete travel search."""
+    flight_request: FlightRequest
+    hotel_request: Optional[HotelRequest] = None
 
 
 class ItineraryRequest(BaseModel):
@@ -84,21 +162,39 @@ class AIResponse(BaseModel):
 
 
 # ==============================================
-# 🚀 Initialize FastAPI
+# Initialize FastAPI
 # ==============================================
-app = FastAPI(title="Travel Planning API", version="1.1.0")
+app = FastAPI(title="Travel Planning API", version="2.0.0")
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Configure appropriately for production
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # ==============================================
-# 🛫 Fetch Data from SerpAPI
+# Fetch Data from SerpAPI
 # ==============================================
 async def run_search(params):
-    """Generic function to run SerpAPI searches asynchronously."""
-    try:
-        return await asyncio.to_thread(lambda: GoogleSearch(params).get_dict())
-    except Exception as e:
-        logger.exception(f"SerpAPI search error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Search API error: {str(e)}")
+    """Generic function to run SerpAPI searches asynchronously with retry logic."""
+    max_retries = 3
+    retry_delay = 1
+    
+    for attempt in range(max_retries):
+        try:
+            return await asyncio.to_thread(lambda: GoogleSearch(params).get_dict())
+        except Exception as e:
+            if attempt < max_retries - 1:
+                logger.warning(f"SerpAPI attempt {attempt + 1} failed, retrying in {retry_delay}s: {str(e)}")
+                await asyncio.sleep(retry_delay)
+                retry_delay *= 2  # Exponential backoff
+            else:
+                logger.exception(f"SerpAPI search error after {max_retries} attempts: {str(e)}")
+                raise HTTPException(status_code=500, detail=f"Search API error: {str(e)}")
 
 
 async def search_flights(flight_request: FlightRequest):
@@ -110,8 +206,8 @@ async def search_flights(flight_request: FlightRequest):
         "engine": "google_flights",
         "hl": "en",
         "gl": "us",
-        "departure_id": flight_request.origin.strip().upper(),
-        "arrival_id": flight_request.destination.strip().upper(),
+        "departure_id": flight_request.origin,
+        "arrival_id": flight_request.destination,
         "outbound_date": flight_request.outbound_date,
         "return_date": flight_request.return_date,
         "currency": "USD"
@@ -121,12 +217,12 @@ async def search_flights(flight_request: FlightRequest):
 
     if "error" in search_results:
         logger.error(f"Flight search error: {search_results['error']}")
-        return {"error": search_results["error"]}
+        raise HTTPException(status_code=400, detail=search_results["error"])
 
     best_flights = search_results.get("best_flights", [])
     if not best_flights:
         logger.warning("No flights found in search results")
-        return []
+        raise HTTPException(status_code=404, detail="No flights found for the specified route and dates")
 
     formatted_flights = []
     for flight in best_flights:
@@ -171,14 +267,16 @@ async def search_hotels(hotel_request: HotelRequest):
 
     if "error" in search_results:
         logger.error(f"Hotel search error: {search_results['error']}")
-        return {"error": search_results["error"]}
+        raise HTTPException(status_code=400, detail=search_results["error"])
 
     hotel_properties = search_results.get("properties", [])
     if not hotel_properties:
         logger.warning("No hotels found in search results")
-        return []
+        raise HTTPException(status_code=404, detail="No hotels found for the specified location and dates")
 
     formatted_hotels = []
+    failed_count = 0
+    
     for hotel in hotel_properties:
         try:
             formatted_hotels.append(HotelInfo(
@@ -189,15 +287,18 @@ async def search_hotels(hotel_request: HotelRequest):
                 link=hotel.get("link", "N/A")
             ))
         except Exception as e:
+            failed_count += 1
             logger.warning(f"Error formatting hotel data: {str(e)}")
-            # Continue with next hotel rather than failing completely
+
+    if failed_count > 0:
+        logger.info(f"Successfully formatted {len(formatted_hotels)} hotels, {failed_count} failed")
 
     logger.info(f"Found {len(formatted_hotels)} hotels")
     return formatted_hotels
 
 
 # ==============================================
-# 🔄 Format Data for AI
+# Format Data for AI
 # ==============================================
 def format_travel_data(data_type, data):
     """Generic formatter for both flight and hotel data."""
@@ -205,28 +306,28 @@ def format_travel_data(data_type, data):
         return f"No {data_type} available."
 
     if data_type == "flights":
-        formatted_text = "✈️ **Available flight options**:\n\n"
+        formatted_text = "Available flight options:\n\n"
         for i, flight in enumerate(data):
             formatted_text += (
                 f"**Flight {i + 1}:**\n"
-                f"✈️ **Airline:** {flight.airline}\n"
-                f"💰 **Price:** ${flight.price}\n"
-                f"⏱️ **Duration:** {flight.duration}\n"
-                f"🛑 **Stops:** {flight.stops}\n"
-                f"🕔 **Departure:** {flight.departure}\n"
-                f"🕖 **Arrival:** {flight.arrival}\n"
-                f"💺 **Class:** {flight.travel_class}\n\n"
+                f"Airline: {flight.airline}\n"
+                f"Price: ${flight.price}\n"
+                f"Duration: {flight.duration}\n"
+                f"Stops: {flight.stops}\n"
+                f"Departure: {flight.departure}\n"
+                f"Arrival: {flight.arrival}\n"
+                f"Class: {flight.travel_class}\n\n"
             )
     elif data_type == "hotels":
-        formatted_text = "🏨 **Available Hotel Options**:\n\n"
+        formatted_text = "Available Hotel Options:\n\n"
         for i, hotel in enumerate(data):
             formatted_text += (
                 f"**Hotel {i + 1}:**\n"
-                f"🏨 **Name:** {hotel.name}\n"
-                f"💰 **Price:** ${hotel.price}\n"
-                f"⭐ **Rating:** {hotel.rating}\n"
-                f"📍 **Location:** {hotel.location}\n"
-                f"🔗 **More Info:** [Link]({hotel.link})\n\n"
+                f"Name: {hotel.name}\n"
+                f"Price: ${hotel.price}\n"
+                f"Rating: {hotel.rating}\n"
+                f"Location: {hotel.location}\n"
+                f"More Info: {hotel.link}\n\n"
             )
     else:
         return "Invalid data type."
@@ -235,7 +336,7 @@ def format_travel_data(data_type, data):
 
 
 # ==============================================
-# 🧠 AI Analysis Functions
+# AI Analysis Functions
 # ==============================================
 async def get_ai_recommendation(data_type, formatted_data):
     """Unified function for getting AI recommendations for both flights and hotels."""
@@ -251,10 +352,10 @@ async def get_ai_recommendation(data_type, formatted_data):
         Recommend the best flight from the available options, based on the details provided below:
 
         **Reasoning for Recommendation:**
-        - **💰 Price:** Provide a detailed explanation about why this flight offers the best value compared to others.
-        - **⏱️ Duration:** Explain why this flight has the best duration in comparison to others.
-        - **🛑 Stops:** Discuss why this flight has minimal or optimal stops.
-        - **💺 Travel Class:** Describe why this flight provides the best comfort and amenities.
+        - **Price:** Provide a detailed explanation about why this flight offers the best value compared to others.
+        - **Duration:** Explain why this flight has the best duration in comparison to others.
+        - **Stops:** Discuss why this flight has minimal or optimal stops.
+        - **Travel Class:** Describe why this flight provides the best comfort and amenities.
 
         Use the provided flight data as the basis for your recommendation. Be sure to justify your choice using clear reasoning for each attribute. Do not repeat the flight details in your response.
         """
@@ -265,16 +366,16 @@ async def get_ai_recommendation(data_type, formatted_data):
         description = """
         Based on the following analysis, generate a detailed recommendation for the best hotel. Your response should include clear reasoning based on price, rating, location, and amenities.
 
-        **🏆 AI Hotel Recommendation**
+        **AI Hotel Recommendation**
         We recommend the best hotel based on the following analysis:
 
         **Reasoning for Recommendation**:
-        - **💰 Price:** The recommended hotel is the best option for the price compared to others, offering the best value for the amenities and services provided.
-        - **⭐ Rating:** With a higher rating compared to the alternatives, it ensures a better overall guest experience. Explain why this makes it the best choice.
-        - **📍 Location:** The hotel is in a prime location, close to important attractions, making it convenient for travelers.
-        - **🛋️ Amenities:** The hotel offers amenities like Wi-Fi, pool, fitness center, free breakfast, etc. Discuss how these amenities enhance the experience, making it suitable for different types of travelers.
+        - **Price:** The recommended hotel is the best option for the price compared to others, offering the best value for the amenities and services provided.
+        - **Rating:** With a higher rating compared to the alternatives, it ensures a better overall guest experience. Explain why this makes it the best choice.
+        - **Location:** The hotel is in a prime location, close to important attractions, making it convenient for travelers.
+        - **Amenities:** The hotel offers amenities like Wi-Fi, pool, fitness center, free breakfast, etc. Discuss how these amenities enhance the experience, making it suitable for different types of travelers.
 
-        📝 **Reasoning Requirements**:
+        **Reasoning Requirements**:
         - Ensure that each section clearly explains why this hotel is the best option based on the factors of price, rating, location, and amenities.
         - Compare it against the other options and explain why this one stands out.
         - Provide concise, well-structured reasoning to make the recommendation clear to the traveler.
@@ -311,7 +412,7 @@ async def get_ai_recommendation(data_type, formatted_data):
 
         # Handle different possible return types from CrewAI
         if hasattr(crew_results, 'outputs') and crew_results.outputs:
-            return crew_results.outputs[0]
+            return str(crew_results.outputs[0])
         elif hasattr(crew_results, 'get'):
             return crew_results.get(role, f"No {data_type} recommendation available.")
         else:
@@ -330,6 +431,9 @@ async def generate_itinerary(destination, flights_text, hotels_text, check_in_da
 
         # Calculate the difference in days
         days = (check_out - check_in).days
+
+        if days <= 0:
+            return "Invalid date range for itinerary generation."
 
         llm_model = initialize_llm()
 
@@ -363,9 +467,9 @@ async def generate_itinerary(destination, flights_text, hotels_text, check_in_da
             - Restaurant recommendations for meals
             - Tips for local transportation
 
-            📝 **Format Requirements**:
+            **Format Requirements**:
             - Use markdown formatting with clear headings (# for main headings, ## for days, ### for sections)
-            - Include emojis for different types of activities (🏛️ for landmarks, 🍽️ for restaurants, etc.)
+            - Include emojis for different types of activities
             - Use bullet points for listing activities
             - Include estimated timings for each activity
             - Format the itinerary to be visually appealing and easy to read
@@ -385,7 +489,7 @@ async def generate_itinerary(destination, flights_text, hotels_text, check_in_da
 
         # Handle different possible return types from CrewAI
         if hasattr(crew_results, 'outputs') and crew_results.outputs:
-            return crew_results.outputs[0]
+            return str(crew_results.outputs[0])
         elif hasattr(crew_results, 'get'):
             return crew_results.get("AI Travel Planner", "No itinerary available.")
         else:
@@ -397,21 +501,24 @@ async def generate_itinerary(destination, flights_text, hotels_text, check_in_da
 
 
 # ==============================================
-# 🚀 API Endpoints
+# API Endpoints
 # ==============================================
+@app.get("/")
+async def root():
+    """Health check endpoint."""
+    return {
+        "status": "online",
+        "version": "2.0.0",
+        "service": "Travel Planning API"
+    }
+
+
 @app.post("/search_flights/", response_model=AIResponse)
 async def get_flight_recommendations(flight_request: FlightRequest):
     """Search flights and get AI recommendation."""
     try:
         # Search for flights
         flights = await search_flights(flight_request)
-
-        # Handle errors
-        if isinstance(flights, dict) and "error" in flights:
-            raise HTTPException(status_code=400, detail=flights["error"])
-
-        if not flights:
-            raise HTTPException(status_code=404, detail="No flights found")
 
         # Format flight data for AI
         flights_text = format_travel_data("flights", flights)
@@ -439,13 +546,6 @@ async def get_hotel_recommendations(hotel_request: HotelRequest):
         # Fetch hotel data
         hotels = await search_hotels(hotel_request)
 
-        # Handle errors
-        if isinstance(hotels, dict) and "error" in hotels:
-            raise HTTPException(status_code=400, detail=hotels["error"])
-
-        if not hotels:
-            raise HTTPException(status_code=404, detail="No hotels found")
-
         # Format hotel data for AI
         hotels_text = format_travel_data("hotels", hotels)
 
@@ -466,10 +566,13 @@ async def get_hotel_recommendations(hotel_request: HotelRequest):
 
 
 @app.post("/complete_search/", response_model=AIResponse)
-async def complete_travel_search(flight_request: FlightRequest, hotel_request: Optional[HotelRequest] = None):
+async def complete_travel_search(request: CompleteSearchRequest):
     """Search for flights and hotels concurrently and get AI recommendations for both."""
     try:
+        flight_request = request.flight_request
+        
         # If hotel request is not provided, create one from flight request
+        hotel_request = request.hotel_request
         if hotel_request is None:
             hotel_request = HotelRequest(
                 location=flight_request.destination,
@@ -540,7 +643,7 @@ async def get_itinerary(itinerary_request: ItineraryRequest):
 
 
 # ==============================================
-# 🌐 Run FastAPI Server
+# Run FastAPI Server
 # ==============================================
 if __name__ == "__main__":
     logger.info("Starting Travel Planning API server")
